@@ -1,6 +1,7 @@
 import { Injectable, NgZone, inject, signal } from '@angular/core';
 import { Router } from '@angular/router';
 import { ApiService, PlayerProfile, PlayerProfileSummary, Video } from '../../services/api.service';
+import { ScreenKeepAwakeService } from './screen-keep-awake.service';
 
 interface PlaybackSource {
   hlsUrl: string | null;
@@ -21,6 +22,7 @@ export class PlayerSessionService {
   private readonly api = inject(ApiService);
   private readonly router = inject(Router);
   private readonly zone = inject(NgZone);
+  private readonly keepAwake = inject(ScreenKeepAwakeService);
 
   readonly isFullscreen = signal(false);
   readonly profile = signal<PlayerProfile | null>(null);
@@ -147,6 +149,7 @@ export class PlayerSessionService {
     }
     this.clearImageAdvanceTimer();
     this.clearUnmuteOverlayTimeout();
+    this.keepAwake.disable();
 
     if (this.currentObjectUrl) {
       this.releaseCurrentObjectUrl();
@@ -192,6 +195,7 @@ export class PlayerSessionService {
     this.stopPlaylistSync();
     this.clearImageAdvanceTimer();
     this.clearUnmuteOverlayTimeout();
+    this.keepAwake.disable();
     this.profile.set(null);
     this.showUnmuteOverlay.set(false);
     this.currentMediaType.set(null);
@@ -240,6 +244,7 @@ export class PlayerSessionService {
     this.stopPlaylistSync();
     this.clearImageAdvanceTimer();
     this.clearUnmuteOverlayTimeout();
+    this.keepAwake.disable();
     this.playerAccessToken = null;
     this.profile.set(null);
     this.showUnmuteOverlay.set(false);
@@ -414,6 +419,7 @@ export class PlayerSessionService {
           void this.syncCacheWithBackend(profile.videos);
           void this.loadAndPlayMedia(0);
         } else {
+          this.keepAwake.disable();
           this.currentMediaType.set(null);
           this.currentImageUrl.set('');
           this.currentVideoPosterUrl.set('');
@@ -430,6 +436,7 @@ export class PlayerSessionService {
         this.stopPlaylistSync();
         this.clearImageAdvanceTimer();
         this.clearUnmuteOverlayTimeout();
+        this.keepAwake.disable();
         this.loading.set(false);
         this.statusMessage.set('Không tìm thấy màn hình được yêu cầu.');
         this.profile.set(null);
@@ -626,6 +633,7 @@ export class PlayerSessionService {
     if (this.currentMediaType() === 'video') {
       this.unmuteAndPlay();
     }
+    this.keepAwake.retry();
     this.requestFullscreenIfNeeded();
   }
 
@@ -830,6 +838,8 @@ export class PlayerSessionService {
       return;
     }
 
+    this.keepAwake.enable({ useVideoFallback: false });
+
     if (playback.hlsUrl) {
       if (!this.videoElement) {
         this.currentImageUrl.set('');
@@ -906,6 +916,7 @@ export class PlayerSessionService {
       this.videoElement.load();
     }
 
+    this.keepAwake.enable({ useVideoFallback: true });
     this.requestFullscreenIfNeeded();
 
     const activeProfile = this.profile();

@@ -4,11 +4,12 @@ import { ActivatedRoute } from '@angular/router';
 import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
 import { combineLatest } from 'rxjs';
 import { PlayerSessionService } from './player-session.service';
+import { ScreenKeepAwakeService } from './screen-keep-awake.service';
 
 @Component({
   selector: 'app-player',
   imports: [CommonModule],
-  providers: [PlayerSessionService],
+  providers: [PlayerSessionService, ScreenKeepAwakeService],
   templateUrl: './player.html',
   styleUrl: './player.css',
 })
