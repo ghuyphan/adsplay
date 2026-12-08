@@ -31,7 +31,7 @@ profileRouter.get(
     '/slug/:slug',
     asyncHandler(async (req, res) => {
         const profile = await getDetailedProfileBySlug(requireNonEmptyString(req.params.slug, 'slug'));
-        res.setHeader('Cache-Control', 'public, max-age=15');
+        res.setHeader('Cache-Control', 'no-store');
         res.json(profile);
     }),
 );

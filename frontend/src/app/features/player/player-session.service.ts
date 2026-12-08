@@ -12,12 +12,19 @@ interface PlaybackSource {
 }
 
 const PLAYER_TOKEN_STORAGE_PREFIX = 'adsplay-player-token:';
+const PLAYER_PROFILE_STORAGE_PREFIX = 'adsplay-player-profile:';
+const MEDIA_CACHE_NAME = 'adsplay-video-cache';
 
 @Injectable()
 export class PlayerSessionService {
   private static readonly MAX_CACHEABLE_VIDEO_BYTES = 120 * 1024 * 1024;
   private static readonly MAX_PREFETCH_VIDEO_BYTES = 80 * 1024 * 1024;
   private static readonly IMAGE_DISPLAY_DURATION_SECONDS = 10;
+  private static readonly IMAGE_LOAD_FALLBACK_EXTRA_SECONDS = 15;
+  private static readonly PLAYBACK_WATCHDOG_INTERVAL_MS = 2000;
+  private static readonly STALL_RECOVERY_TIMEOUT_MS = 20000;
+  private static readonly ENDED_GRACE_TIMEOUT_MS = 2000;
+  private static readonly PROFILE_RETRY_DELAY_MS = 5000;
 
   private readonly api = inject(ApiService);
   private readonly router = inject(Router);
@@ -48,11 +55,16 @@ export class PlayerSessionService {
     destroy(): void;
     loadSource(source: string): void;
     on(event: string, handler: (...args: unknown[]) => void): void;
+    recoverMediaError?: () => void;
   } | null = null;
   private autoReloadInterval: number | null = null;
   private imageAdvanceTimeout: number | null = null;
   private playlistSyncInterval: number | null = null;
-  private endedSafetyTimeout: number | null = null;
+  private playbackWatchdogInterval: number | null = null;
+  private profileRetryTimeout: number | null = null;
+  private lastPlaybackTime = -1;
+  private lastPlaybackProgressAt = 0;
+  private hasTriedHlsMediaRecovery = false;
   private heartbeatFailures = 0;
   private isPlaylistUpdated = false;
   private activeLoadToken = 0;
@@ -144,9 +156,8 @@ export class PlayerSessionService {
       window.clearInterval(this.autoReloadInterval);
     }
     this.stopPlaylistSync();
-    if (this.endedSafetyTimeout) {
-      window.clearTimeout(this.endedSafetyTimeout);
-    }
+    this.stopPlaybackWatchdog();
+    this.clearProfileRetryTimeout();
     this.clearImageAdvanceTimer();
     this.clearUnmuteOverlayTimeout();
     this.keepAwake.disable();
@@ -193,6 +204,8 @@ export class PlayerSessionService {
 
     this.stopHeartbeat(true);
     this.stopPlaylistSync();
+    this.stopPlaybackWatchdog();
+    this.clearProfileRetryTimeout();
     this.clearImageAdvanceTimer();
     this.clearUnmuteOverlayTimeout();
     this.keepAwake.disable();
@@ -216,21 +229,28 @@ export class PlayerSessionService {
   }
 
   onVideoEnded() {
-    if (this.endedSafetyTimeout) {
-      window.clearTimeout(this.endedSafetyTimeout);
-    }
+    this.stopPlaybackWatchdog();
     this.next();
   }
 
   onMetadataLoaded(event: Event) {
     const video = event.target as HTMLVideoElement;
-    this.startEndedSafetyTimer(video.duration);
+    this.startPlaybackWatchdog();
     this.isVideoPortrait.set(video.videoHeight > video.videoWidth);
     this.requestFullscreenIfNeeded();
     this.playVideo();
   }
 
+  onVideoTimeUpdate(event: Event) {
+    const video = event.target as HTMLVideoElement;
+    if (Number.isFinite(video.currentTime) && video.currentTime !== this.lastPlaybackTime) {
+      this.lastPlaybackTime = video.currentTime;
+      this.lastPlaybackProgressAt = Date.now();
+    }
+  }
+
   onVideoError() {
+    this.stopPlaybackWatchdog();
     if (this.activePlaybackMode === 'hls' && this.activePlayback && !this.hasTriedMp4Fallback) {
       void this.fallbackToMp4(this.activePlayback);
       return;
@@ -242,6 +262,8 @@ export class PlayerSessionService {
   backToSelection() {
     this.stopHeartbeat(true);
     this.stopPlaylistSync();
+    this.stopPlaybackWatchdog();
+    this.clearProfileRetryTimeout();
     this.clearImageAdvanceTimer();
     this.clearUnmuteOverlayTimeout();
     this.keepAwake.disable();
@@ -261,6 +283,16 @@ export class PlayerSessionService {
 
   onImageLoaded() {
     this.requestFullscreenIfNeeded();
+    if (this.currentMediaType() === 'image') {
+      this.scheduleImageAdvance(this.getCurrentImageDurationSeconds());
+    }
+  }
+
+  onImageError() {
+    if (this.currentMediaType() === 'image') {
+      this.clearImageAdvanceTimer();
+      this.next();
+    }
   }
 
   private resetActivityTimer() {
@@ -319,6 +351,22 @@ export class PlayerSessionService {
     }
   }
 
+  private clearProfileRetryTimeout() {
+    if (this.profileRetryTimeout) {
+      window.clearTimeout(this.profileRetryTimeout);
+      this.profileRetryTimeout = null;
+    }
+  }
+
+  private stopPlaybackWatchdog() {
+    if (this.playbackWatchdogInterval) {
+      window.clearInterval(this.playbackWatchdogInterval);
+      this.playbackWatchdogInterval = null;
+    }
+    this.lastPlaybackTime = -1;
+    this.lastPlaybackProgressAt = 0;
+  }
+
   private clearImageAdvanceTimer() {
     if (this.imageAdvanceTimeout) {
       window.clearTimeout(this.imageAdvanceTimeout);
@@ -371,8 +419,16 @@ export class PlayerSessionService {
           this.startHeartbeat();
         }
 
-        const currentVideosHash = activeProfile.videos?.map((video) => video.id).join(',') || '';
-        const newVideosHash = updatedProfile.videos?.map((video) => video.id).join(',') || '';
+        this.storeCachedProfile(updatedProfile);
+        const buildPlaylistSignature = (videos?: Video[]) =>
+          videos
+            ?.map(
+              (video) =>
+                `${video.id}:${video.updatedAt}:${video.processingStatus}:${video.hlsManifestPath || ''}`,
+            )
+            .join(',') || '';
+        const currentVideosHash = buildPlaylistSignature(activeProfile.videos);
+        const newVideosHash = buildPlaylistSignature(updatedProfile.videos);
 
         if (currentVideosHash !== newVideosHash) {
           if (updatedProfile.videos) {
@@ -403,46 +459,72 @@ export class PlayerSessionService {
   private loadProfileBySlug(profileSlug: string) {
     this.stopHeartbeat(true);
     this.stopPlaylistSync();
+    this.stopPlaybackWatchdog();
+    this.clearProfileRetryTimeout();
     this.clearImageAdvanceTimer();
     this.clearUnmuteOverlayTimeout();
     this.loading.set(true);
     this.api.getProfileBySlug(profileSlug).subscribe({
       next: (profile) => {
-        this.profile.set(profile);
-        this.currentVideoIndex.set(0);
-        this.loading.set(false);
-        this.statusMessage.set(null);
-        this.heartbeatFailures = 0;
-        this.startHeartbeat();
-
-        if (profile.videos.length) {
-          void this.syncCacheWithBackend(profile.videos);
-          void this.loadAndPlayMedia(0);
-        } else {
+        this.storeCachedProfile(profile);
+        this.activateProfile(profile);
+      },
+      error: (error: { status?: number }) => {
+        if (error?.status === 404) {
+          this.clearCachedProfile(profileSlug);
+          this.stopHeartbeat(true);
+          this.stopPlaylistSync();
+          this.clearImageAdvanceTimer();
+          this.clearUnmuteOverlayTimeout();
           this.keepAwake.disable();
-          this.currentMediaType.set(null);
-          this.currentImageUrl.set('');
-          this.currentVideoPosterUrl.set('');
-          this.pendingPlayback = null;
-          this.activePlayback = null;
-          this.localVideoUrl.set('');
-          this.statusMessage.set('Playlist hiện tại không có nội dung.');
+          this.loading.set(false);
+          this.statusMessage.set('Không tìm thấy màn hình được yêu cầu.');
+          this.profile.set(null);
+          void this.router.navigate(['/player']);
+          return;
         }
 
-        this.startPlaylistSync();
-      },
-      error: () => {
-        this.stopHeartbeat(true);
-        this.stopPlaylistSync();
-        this.clearImageAdvanceTimer();
-        this.clearUnmuteOverlayTimeout();
-        this.keepAwake.disable();
+        const cachedProfile = this.getCachedProfile(profileSlug);
+        if (cachedProfile) {
+          this.activateProfile(cachedProfile, true);
+          return;
+        }
+
         this.loading.set(false);
-        this.statusMessage.set('Không tìm thấy màn hình được yêu cầu.');
-        this.profile.set(null);
-        void this.router.navigate(['/player']);
+        this.statusMessage.set('Không thể kết nối máy chủ. Đang thử kết nối lại...');
+        this.profileRetryTimeout = window.setTimeout(() => {
+          this.profileRetryTimeout = null;
+          this.loadProfileBySlug(profileSlug);
+        }, PlayerSessionService.PROFILE_RETRY_DELAY_MS);
       },
     });
+  }
+
+  private activateProfile(profile: PlayerProfile, fromCache = false) {
+    this.profile.set(profile);
+    this.currentVideoIndex.set(0);
+    this.loading.set(false);
+    this.statusMessage.set(null);
+    this.heartbeatFailures = 0;
+    this.startHeartbeat();
+
+    if (profile.videos.length) {
+      if (!fromCache) {
+        void this.syncCacheWithBackend(profile.videos);
+      }
+      void this.loadAndPlayMedia(0);
+    } else {
+      this.keepAwake.disable();
+      this.currentMediaType.set(null);
+      this.currentImageUrl.set('');
+      this.currentVideoPosterUrl.set('');
+      this.pendingPlayback = null;
+      this.activePlayback = null;
+      this.localVideoUrl.set('');
+      this.statusMessage.set('Playlist hiện tại không có nội dung.');
+    }
+
+    this.startPlaylistSync();
   }
 
   private async loadAndPlayMedia(index: number) {
@@ -461,101 +543,83 @@ export class PlayerSessionService {
     const loadToken = ++this.activeLoadToken;
 
     if (video.mediaType === 'image') {
+      const cachedObjectUrl = await this.tryCreateCachedObjectUrl(serverUrl, loadToken);
+      if (loadToken !== this.activeLoadToken) {
+        if (cachedObjectUrl) {
+          URL.revokeObjectURL(cachedObjectUrl);
+        }
+        return;
+      }
+
       this.releaseCurrentObjectUrl();
+      if (cachedObjectUrl) {
+        this.currentObjectUrl = cachedObjectUrl;
+      } else {
+        void this.cacheUrlInBackground(serverUrl);
+      }
+
       await this.applyPlayback({
         hlsUrl: null,
         loadToken,
         mediaType: 'image',
         posterUrl: '',
-        sourceUrl: serverUrl,
+        sourceUrl: cachedObjectUrl || serverUrl,
       });
+      void this.prefetchUpcomingMedia(index);
       return;
     }
 
-    if (hlsUrl) {
-      this.releaseCurrentObjectUrl();
-      await this.applyPlayback({
-        hlsUrl,
-        loadToken,
-        mediaType: 'video',
-        posterUrl,
-        sourceUrl: serverUrl,
-      });
-      return;
-    }
-
-    if (!this.shouldCacheVideo(video)) {
-      this.releaseCurrentObjectUrl();
-      await this.applyPlayback({
-        hlsUrl: null,
-        loadToken,
-        mediaType: 'video',
-        posterUrl,
-        sourceUrl: serverUrl,
-      });
-      void this.prefetchUpcomingVideo(index);
-      return;
-    }
-
-    try {
-      const cache = await caches.open('adsplay-video-cache');
-      let response = await cache.match(serverUrl);
-
-      if (!response) {
-        response = await fetch(serverUrl);
-        if (!response.ok) {
-          this.triggerManualSync();
-          this.next();
-          return;
-        }
-
-        try {
-          await cache.put(serverUrl, response.clone());
-        } catch (error) {
-          if ((error as { name?: string }).name === 'QuotaExceededError') {
-            await caches.delete('adsplay-video-cache');
-          }
-        }
-      }
-
-      const blob = await response.blob();
+    const canCacheVideo = this.shouldCacheVideo(video);
+    if (canCacheVideo) {
+      const cachedObjectUrl = await this.tryCreateCachedObjectUrl(serverUrl, loadToken);
       if (loadToken !== this.activeLoadToken) {
+        if (cachedObjectUrl) {
+          URL.revokeObjectURL(cachedObjectUrl);
+        }
         return;
       }
 
-      this.releaseCurrentObjectUrl();
-      this.currentObjectUrl = URL.createObjectURL(blob);
-      await this.applyPlayback({
-        hlsUrl: null,
-        loadToken,
-        mediaType: 'video',
-        posterUrl,
-        sourceUrl: this.currentObjectUrl,
-      });
-      void this.prefetchUpcomingVideo(index);
-    } catch {
-      if (loadToken !== this.activeLoadToken) {
+      if (cachedObjectUrl) {
+        this.releaseCurrentObjectUrl();
+        this.currentObjectUrl = cachedObjectUrl;
+        await this.applyPlayback({
+          hlsUrl: null,
+          loadToken,
+          mediaType: 'video',
+          posterUrl,
+          sourceUrl: cachedObjectUrl,
+        });
+        void this.prefetchUpcomingMedia(index);
         return;
       }
-
-      this.releaseCurrentObjectUrl();
-      await this.applyPlayback({
-        hlsUrl: null,
-        loadToken,
-        mediaType: 'video',
-        posterUrl,
-        sourceUrl: serverUrl,
-      });
     }
+
+    this.releaseCurrentObjectUrl();
+    await this.applyPlayback({
+      hlsUrl,
+      loadToken,
+      mediaType: 'video',
+      posterUrl,
+      sourceUrl: serverUrl,
+    });
+
+    if (canCacheVideo) {
+      void this.cacheUrlInBackground(serverUrl);
+    }
+    void this.prefetchUpcomingMedia(index);
   }
 
   private async syncCacheWithBackend(validVideos: Video[]) {
+    if (typeof caches === 'undefined') {
+      return;
+    }
+
     try {
-      const cache = await caches.open('adsplay-video-cache');
+      const cache = await caches.open(MEDIA_CACHE_NAME);
       const cachedRequests = await cache.keys();
       const validUrls = new Set(
         validVideos
-          .filter((video) => video.mediaType === 'video' && this.shouldCacheVideo(video))
+          .filter((video) => video.mediaType === 'image' || this.shouldCacheVideo(video))
           .map((video) => new URL(this.api.getMediaStreamUrl(video), window.location.origin).toString()),
       );
 
@@ -569,20 +633,58 @@ export class PlayerSessionService {
     }
   }
 
-  private startEndedSafetyTimer(duration: number) {
-    if (this.endedSafetyTimeout) {
-      window.clearTimeout(this.endedSafetyTimeout);
-    }
+  private startPlaybackWatchdog() {
+    this.stopPlaybackWatchdog();
+    this.lastPlaybackTime = this.videoElement?.currentTime ?? 0;
+    this.lastPlaybackProgressAt = Date.now();
 
-    if (!duration || Number.isNaN(duration)) {
-      return;
-    }
+    this.playbackWatchdogInterval = window.setInterval(() => {
+      const video = this.videoElement;
+      if (!video || this.currentMediaType() !== 'video') {
+        return;
+      }
 
-    this.endedSafetyTimeout = window.setTimeout(() => {
-      if (this.videoElement && !this.videoElement.paused) {
+      const now = Date.now();
+      const currentTime = video.currentTime;
+      const duration = video.duration;
+
+      if (video.ended) {
+        this.onVideoEnded();
+        return;
+      }
+
+      if (Number.isFinite(currentTime) && currentTime !== this.lastPlaybackTime) {
+        this.lastPlaybackTime = currentTime;
+        this.lastPlaybackProgressAt = now;
+        return;
+      }
+
+      if (video.paused) {
+        return;
+      }
+
+      const stalledForMs = now - this.lastPlaybackProgressAt;
+
+      if (
+        Number.isFinite(duration) &&
+        duration > 0 &&
+        currentTime >= duration - 0.5 &&
+        stalledForMs >= PlayerSessionService.ENDED_GRACE_TIMEOUT_MS
+      ) {
+        this.onVideoEnded();
+        return;
+      }
+
+      if (stalledForMs >= PlayerSessionService.STALL_RECOVERY_TIMEOUT_MS) {
+        this.stopPlaybackWatchdog();
+        if (this.activePlaybackMode === 'hls' && this.activePlayback && !this.hasTriedMp4Fallback) {
+          void this.fallbackToMp4(this.activePlayback);
+          return;
+        }
+
         this.onVideoEnded();
       }
-    }, (duration + 2) * 1000);
+    }, PlayerSessionService.PLAYBACK_WATCHDOG_INTERVAL_MS);
   }
 
   private async playVideo() {
@@ -690,45 +792,81 @@ export class PlayerSessionService {
     );
   }
 
-  private async prefetchUpcomingVideo(currentIndex: number) {
-    const activeProfile = this.profile();
-    if (!activeProfile?.videos?.length || activeProfile.videos.length < 2) {
-      return;
+  private async tryCreateCachedObjectUrl(url: string, loadToken: number): Promise<string | null> {
+    if (typeof caches === 'undefined') {
+      return null;
     }
 
-    const nextIndex = (currentIndex + 1) % activeProfile.videos.length;
-    const nextVideo = activeProfile.videos[nextIndex];
+    try {
+      const cache = await caches.open(MEDIA_CACHE_NAME);
+      const cached = await cache.match(url);
+      if (!cached) {
+        return null;
+      }
 
-    if (
-      !this.shouldCacheVideo(nextVideo) ||
-      nextVideo.size > PlayerSessionService.MAX_PREFETCH_VIDEO_BYTES
-    ) {
-      return;
+      const blob = await cached.blob();
+      if (loadToken !== this.activeLoadToken) {
+        return null;
+      }
+
+      return URL.createObjectURL(blob);
+    } catch {
+      return null;
     }
+  }
 
-    const streamUrl = this.api.getMediaStreamUrl(nextVideo);
-    if (this.prefetchingUrls.has(streamUrl)) {
+  private async cacheUrlInBackground(streamUrl: string) {
+    if (typeof caches === 'undefined' || this.prefetchingUrls.has(streamUrl)) {
       return;
     }
 
     this.prefetchingUrls.add(streamUrl);
 
     try {
-      const cache = await caches.open('adsplay-video-cache');
+      const cache = await caches.open(MEDIA_CACHE_NAME);
       const existing = await cache.match(streamUrl);
       if (existing) {
         return;
       }
 
       const response = await fetch(streamUrl);
-      if (response.ok) {
+      if (!response.ok) {
+        return;
+      }
+
+      try {
         await cache.put(streamUrl, response);
+      } catch (error) {
+        if ((error as { name?: string }).name === 'QuotaExceededError') {
+          await caches.delete(MEDIA_CACHE_NAME);
+        }
       }
     } catch {
-      // Background prefetch should never affect playback.
+      // Background caching should never interrupt active playback.
     } finally {
       this.prefetchingUrls.delete(streamUrl);
     }
+  }
+
+  private async prefetchUpcomingMedia(currentIndex: number) {
+    const activeProfile = this.profile();
+    if (!activeProfile?.videos?.length || activeProfile.videos.length < 2) {
+      return;
+    }
+
+    const nextIndex = (currentIndex + 1) % activeProfile.videos.length;
+    const nextItem = activeProfile.videos[nextIndex];
+
+    if (nextItem.mediaType === 'video') {
+      if (
+        !this.shouldCacheVideo(nextItem) ||
+        nextItem.size > PlayerSessionService.MAX_PREFETCH_VIDEO_BYTES
+      ) {
+        return;
+      }
+    }
+
+    await this.cacheUrlInBackground(this.api.getMediaStreamUrl(nextItem));
   }
 
   private releaseCurrentObjectUrl() {
@@ -791,6 +929,52 @@ export class PlayerSessionService {
 
     try {
       localStorage.removeItem(`${PLAYER_TOKEN_STORAGE_PREFIX}${profileSlug}`);
+    } catch {
+      return;
+    }
+  }
+
+  private getCachedProfile(profileSlug: string): PlayerProfile | null {
+    if (typeof localStorage === 'undefined' || !profileSlug) {
+      return null;
+    }
+
+    try {
+      const raw = localStorage.getItem(`${PLAYER_PROFILE_STORAGE_PREFIX}${profileSlug}`);
+      if (!raw) {
+        return null;
+      }
+
+      const parsed = JSON.parse(raw) as PlayerProfile;
+      if (!parsed || typeof parsed.slug !== 'string' || !Array.isArray(parsed.videos)) {
+        return null;
+      }
+
+      return parsed;
+    } catch {
+      return null;
+    }
+  }
+
+  private storeCachedProfile(profile: PlayerProfile) {
+    if (typeof localStorage === 'undefined' || !profile?.slug) {
+      return;
+    }
+
+    try {
+      localStorage.setItem(`${PLAYER_PROFILE_STORAGE_PREFIX}${profile.slug}`, JSON.stringify(profile));
+    } catch {
+      return;
+    }
+  }
+
+  private clearCachedProfile(profileSlug: string) {
+    if (typeof localStorage === 'undefined' || !profileSlug) {
+      return;
+    }
+
+    try {
+      localStorage.removeItem(`${PLAYER_PROFILE_STORAGE_PREFIX}${profileSlug}`);
     } catch {
       return;
     }
@@ -865,11 +1049,30 @@ export class PlayerSessionService {
         this.videoElement.removeAttribute('src');
         this.videoElement.load();
 
-        const hlsInstance = new Hls();
+        const hlsInstance = new Hls({
+          fragLoadingMaxRetry: 4,
+          fragLoadingTimeOut: 20000,
+          lowLatencyMode: false,
+          manifestLoadingTimeOut: 15000,
+          maxBufferLength: 30,
+          maxMaxBufferLength: 60,
+          startLevel: -1,
+        });
         this.hlsInstance = hlsInstance;
+        this.hasTriedHlsMediaRecovery = false;
 
         hlsInstance.on(Hls.Events.ERROR, (_event, data) => {
           if (!data.fatal || playback.loadToken !== this.activeLoadToken) {
+            return;
+          }
+
+          if (
+            data.type === Hls.ErrorTypes.MEDIA_ERROR &&
+            !this.hasTriedHlsMediaRecovery &&
+            typeof hlsInstance.recoverMediaError === 'function'
+          ) {
+            this.hasTriedHlsMediaRecovery = true;
+            hlsInstance.recoverMediaError();
             return;
           }
 
@@ -900,8 +1103,25 @@ export class PlayerSessionService {
     this.applyMp4Playback(playback);
   }
 
+  private getCurrentImageDurationSeconds() {
+    const activeProfile = this.profile();
+    const currentItem = activeProfile?.videos?.[this.currentVideoIndex()];
+    return Math.max(
+      3,
+      Math.round(currentItem?.durationSeconds || PlayerSessionService.IMAGE_DISPLAY_DURATION_SECONDS),
+    );
+  }
+
+  private scheduleImageAdvance(durationSeconds: number) {
+    this.clearImageAdvanceTimer();
+    this.imageAdvanceTimeout = window.setTimeout(() => {
+      this.next();
+    }, durationSeconds * 1000);
+  }
+
   private applyImagePlayback(playback: PlaybackSource) {
     this.destroyHls();
+    this.stopPlaybackWatchdog();
     this.activePlaybackMode = null;
     this.clearUnmuteOverlayTimeout();
     this.showUnmuteOverlay.set(false);
@@ -919,16 +1139,10 @@ export class PlayerSessionService {
     this.keepAwake.enable({ useVideoFallback: true });
     this.requestFullscreenIfNeeded();
 
-    const activeProfile = this.profile();
-    const currentItem = activeProfile?.videos?.[this.currentVideoIndex()];
-    const durationSeconds = Math.max(
-      3,
-      Math.round(currentItem?.durationSeconds || PlayerSessionService.IMAGE_DISPLAY_DURATION_SECONDS),
+    const durationSeconds = this.getCurrentImageDurationSeconds();
+    this.scheduleImageAdvance(
+      durationSeconds + PlayerSessionService.IMAGE_LOAD_FALLBACK_EXTRA_SECONDS,
     );
-
-    this.imageAdvanceTimeout = window.setTimeout(() => {
-      this.next();
-    }, durationSeconds * 1000);
   }
 
   private applyMp4Playback(playback: PlaybackSource) {
@@ -949,9 +1163,23 @@ export class PlayerSessionService {
     }
 
     this.hasTriedMp4Fallback = true;
+    const cachedObjectUrl = await this.tryCreateCachedObjectUrl(playback.sourceUrl, playback.loadToken);
+    if (playback.loadToken !== this.activeLoadToken) {
+      if (cachedObjectUrl) {
+        URL.revokeObjectURL(cachedObjectUrl);
+      }
+      return;
+    }
+
+    if (cachedObjectUrl) {
+      this.releaseCurrentObjectUrl();
+      this.currentObjectUrl = cachedObjectUrl;
+    }
+
     await this.applyPlayback({
       ...playback,
       hlsUrl: null,
+      sourceUrl: cachedObjectUrl || playback.sourceUrl,
     });
   }
 

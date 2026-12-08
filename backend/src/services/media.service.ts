@@ -183,12 +183,59 @@ const createPoster = async (sourcePath: string, outputPath: string) => {
     });
 };
 
-const transcodeToHls = async (sourcePath: string, outputDir: string) => {
-    const ffmpegBinary = getRequiredBinary(ffmpegPath, 'ffmpeg');
-    await fs.emptyDir(outputDir);
+interface HlsVariantSpec {
+    audioBitrate: string;
+    bandwidth: number;
+    bufsize: string;
+    crf: string;
+    level: string;
+    maxrate: string;
+    name: string;
+    profile: string;
+    resolution: string;
+    scaleFilter: string;
+}
 
-    const playlistPath = path.join(outputDir, 'playlist.m3u8');
-    const segmentPattern = path.join(outputDir, 'segment-%03d.ts');
+const HLS_VARIANTS: readonly HlsVariantSpec[] = [
+    {
+        audioBitrate: '96k',
+        bandwidth: 1050000,
+        bufsize: '1800k',
+        crf: '26',
+        level: '3.1',
+        maxrate: '900k',
+        name: 'low',
+        profile: 'main',
+        resolution: '854x480',
+        scaleFilter: "scale=w='min(854,iw)':h='min(480,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2",
+    },
+    {
+        audioBitrate: '128k',
+        bandwidth: 3700000,
+        bufsize: '7000k',
+        crf: '24',
+        level: '4.1',
+        maxrate: '3500k',
+        name: 'high',
+        profile: 'high',
+        resolution: '1920x1080',
+        scaleFilter: "scale=w='min(1920,iw)':h='min(1080,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2",
+    },
+] as const;
+
+export const buildHlsMasterPlaylist = (variants: ReadonlyArray<Pick<HlsVariantSpec, 'bandwidth' | 'name' | 'resolution'>>) => {
+    const lines = ['#EXTM3U', '#EXT-X-VERSION:3'];
+    for (const variant of variants) {
+        lines.push(`#EXT-X-STREAM-INF:BANDWIDTH=${variant.bandwidth},RESOLUTION=${variant.resolution}`);
+        lines.push(`${variant.name}.m3u8`);
+    }
+    return `${lines.join('\n')}\n`;
+};
+
+const transcodeHlsVariant = async (sourcePath: string, outputDir: string, variant: HlsVariantSpec) => {
+    const ffmpegBinary = getRequiredBinary(ffmpegPath, 'ffmpeg');
+    const variantPlaylistPath = path.join(outputDir, `${variant.name}.m3u8`);
+    const segmentPattern = path.join(outputDir, `${variant.name}-%03d.ts`);
 
     await new Promise<void>((resolve, reject) => {
         const process = spawn(ffmpegBinary, [
@@ -198,25 +245,25 @@ const transcodeToHls = async (sourcePath: string, outputDir: string) => {
             '-preset',
             'veryfast',
             '-crf',
-            '24',
+            variant.crf,
             '-maxrate',
-            '3500k',
+            variant.maxrate,
             '-bufsize',
-            '7000k',
+            variant.bufsize,
             '-vf',
-            'scale=w=1920:h=1080:force_original_aspect_ratio=decrease',
+            variant.scaleFilter,
             '-pix_fmt',
             'yuv420p',
             '-profile:v',
-            'high',
+            variant.profile,
             '-level',
-            '4.1',
+            variant.level,
             '-c:v',
             'libx264',
             '-c:a',
             'aac',
             '-b:a',
-            '128k',
+            variant.audioBitrate,
             '-hls_time',
             '6',
             '-hls_playlist_type',
@@ -225,7 +272,7 @@ const transcodeToHls = async (sourcePath: string, outputDir: string) => {
             segmentPattern,
             '-f',
             'hls',
-            playlistPath,
+            variantPlaylistPath,
         ]);
 
         let stderr = '';
@@ -241,11 +288,25 @@ const transcodeToHls = async (sourcePath: string, outputDir: string) => {
                 return;
             }
 
-            reject(new Error(stderr.trim() || `ffmpeg HLS exited with code ${code}`));
+            reject(new Error(stderr.trim() || `ffmpeg HLS (${variant.name}) exited with code ${code}`));
         });
     });
+};
 
-    return playlistPath;
+const transcodeToHls = async (sourcePath: string, outputDir: string, sourceHeight?: number) => {
+    await fs.emptyDir(outputDir);
+
+    const variantsToBuild =
+        sourceHeight && sourceHeight <= 480 ? HLS_VARIANTS.filter((variant) => variant.name === 'low') : HLS_VARIANTS;
+
+    for (const variant of variantsToBuild) {
+        await transcodeHlsVariant(sourcePath, outputDir, variant);
+    }
+
+    const masterPlaylistPath = path.join(outputDir, 'playlist.m3u8');
+    await fs.writeFile(masterPlaylistPath, buildHlsMasterPlaylist(variantsToBuild), 'utf8');
+
+    return masterPlaylistPath;
 };
 
 const processNext = async () => {
@@ -313,7 +374,7 @@ const processNext = async () => {
         const hlsDir = ensureHlsDir(video.id);
         let hlsManifestPath: string | undefined;
         try {
-            const playlistPath = await transcodeToHls(selectedStreamPath, hlsDir);
+            const playlistPath = await transcodeToHls(sourcePath, hlsDir, video.height);
             hlsManifestPath = toUploadsRelativePath(playlistPath);
         } catch (error) {
             await fs.remove(hlsDir);
